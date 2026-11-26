@@ -29,6 +29,9 @@ class PerfBoostController(nn.Module):
         ren_internal_state_init=None,
         # misc
         output_amplification: float=20,
+        init_impulse: bool = False,
+        ren_input_mode: str = "gated",
+        hold_steps: int = None,
     ):
         """
          Args:
@@ -43,8 +46,26 @@ class PerfBoostController(nn.Module):
             epsilon (float, optional): Positive and negligible scalar to force positive definite matrices.
             contraction_rate_lb (float, optional): Lower bound on the contraction rate. Defaults to 1.
             ren_internal_state_init (torch.Tensor, optional): initial state of the REN. Defaults to 0 when None.
+            init_impulse (bool): if True, feed the initial plant state to the REN at t=0 (PB convention
+                w_0 = x_0). Default False: every rollout starts from the same hard-coded equilibrium,
+                so x_0 carries no information and only excites a start-up transient that is untrained
+                when the warm-up runs without gradients (--grad-start). With False, the REN input is
+                ~0 until the grid-voltage fault appears.
+            ren_input_mode (str): what the REN sees besides the reconstructed disturbance w_.
+                "gated" (original): window * (v_dc, i_ga, i_gb), flag * |v_g|, window * v_g.
+                "delta": grid-voltage DEVIATIONS, ungated and naturally zero when the grid is healthy:
+                    dv_g = v_g - V_nom*(cos th, sin th), d|v_g| = |v_g| - V_nom,
+                    plus the state context window * (v_dc - v_ref, i_ga, i_gb).
+            hold_steps (int or None): fault window length after the last detected deviation.
+                None (default): window closes at the first v_beta zero crossing after the fault
+                (at most one period). int: window stays open exactly hold_steps steps after the
+                last deviation, e.g. 400 = 100 ms of post-fault recovery.
         """
         super().__init__()
+        assert ren_input_mode in ("gated", "delta"), ren_input_mode
+        self.init_impulse = init_impulse
+        self.ren_input_mode = ren_input_mode
+        self.hold_steps = hold_steps
 
         self.output_amplification = output_amplification
         # set initial conditions
@@ -106,23 +127,29 @@ class PerfBoostController(nn.Module):
         # define the system dynamics without process noise
         self.noiseless_forward = noiseless_forward
 
-        self.reset(batch_size=batch_size)
+        self.reset()
 
-    def reset(self,batch_size=None):
+    def reset(self):
         """
         set time to 0 and reset to initial state.
         """
-        self.t = 0  # time
+        # time step as a 0-d tensor (not a python int): a changing python int would force
+        # torch.compile to recompile every step
+        self.t = torch.zeros((), dtype=torch.long, device=device)
         self.last_input = self.input_init.detach().clone()
         self.last_output = self.output_init.detach().clone()
         self.last_d = self.d_init.detach().clone()
         self.last_vg = self.vg_init.detach().clone()
-        self.c_ren.x = self.c_ren.init_x 
-        self.last_disturbance_t = torch.full((batch_size,1,1),-1000).to(device)   # time step of the last disturbance occurrence
-        
-        self.v_beta_prev = torch.full((batch_size,1,1),0).to(device)
-        self.v_alpha_prev = torch.full((batch_size,1,1),3150).to(device)
-        self.sign_change_happened = torch.zeros((batch_size,1,1),device=device).bool()
+        self.c_ren.x = self.c_ren.init_x
+        self.c_ren.invalidate_cache()   # parameters may have changed since the last rollout
+        self._reset_fault_flags(self.batch_size)
+
+    def _reset_fault_flags(self, n):
+        """Per-rollout fault-detection state, sized to the actual batch n."""
+        self.last_disturbance_t = torch.full((n,1,1), -1000, dtype=torch.long, device=device)
+        self.v_beta_prev = torch.zeros((n,1,1), device=device)
+        self.v_alpha_prev = torch.full((n,1,1), 3150., device=device)
+        self.sign_change_happened = torch.zeros((n,1,1), device=device).bool()
         #self.emme.reset()
 
     def forward(self, input_t: torch.Tensor,d: torch.Tensor,vg:torch.Tensor,init = False, no_PB = False):
@@ -138,7 +165,9 @@ class PerfBoostController(nn.Module):
         """
         
         if init:
-            w_ = input_t
+            # size the fault-detection state to the batch actually being rolled out
+            self._reset_fault_flags(input_t.shape[0])
+            w_ = input_t if self.init_impulse else torch.zeros_like(input_t)
         else:
 
             # apply noiseless forward to get noise less input (noise less state of the plant)
@@ -156,20 +185,24 @@ class PerfBoostController(nn.Module):
             #w_[:,:,0:1] = w_[:,:,0:1]/self.wbase
             #w_[:,:,1:4] = w_[:,:,1:4]/self.Vbase  # shift the first element to be the error from the reference
         # reconstruct the noise
-        theta = 2*np.pi*50*self.t*self.h
+        # grid phase; t mod one period keeps theta in [0, 2pi) so float32 stays exact
+        theta = (2*np.pi/self.period_step) * torch.remainder(self.t, self.period_step).to(torch.float32)
 
         v_norm = torch.norm(vg[:,:,0:2], p=2, dim=-1)
         v_norm = v_norm.unsqueeze(-1)    # shape: (N, M, 1)
 
-        v_norm_dist = v_norm - self.v_norm_nom
-        v_norm_dist = torch.where(torch.norm(v_norm_dist)>self.threshold, v_norm, torch.zeros_like(v_norm_dist))/self.Vbase
-        v_norm_dist = v_norm_dist
+        # Per-rollout fault detection: |v_g| deviates from nominal in THIS sample.
+        # (Previously torch.norm over the whole batch, so a fault in one rollout
+        # switched the flag on for every rollout in the batch.)
+        in_disturbance = (v_norm - self.v_norm_nom).abs() > self.threshold   # (N,1,1) bool
+        v_norm_dist = torch.where(in_disturbance, v_norm, torch.zeros_like(v_norm))/self.Vbase
 
         vg_pu = vg / self.Vbase
 
         v_beta = vg[:,:,1:2]
         v_alpha = vg[:,:,0:1]
         is_disturbance = torch.zeros((vg.shape[0],1,1),device=device)
+        is_ldisturbance = torch.zeros((vg.shape[0],1,1),device=device)
 
         """if torch.norm(v_dq-self.last_dq) > 1e-3:
             is_disturbance += 1
@@ -178,20 +211,16 @@ class PerfBoostController(nn.Module):
 
 
                 # Check for new disturbance
-        in_disturbance = (torch.norm(v_norm - self.v_norm_nom) > self.threshold)
-  
-        self.last_disturbance_t = torch.where(in_disturbance,torch.full_like(self.last_disturbance_t,int(self.t)),self.last_disturbance_t)
+        self.last_disturbance_t = torch.where(in_disturbance,self.t,self.last_disturbance_t)
         self.sign_change_happened = torch.where(in_disturbance,torch.zeros_like(self.sign_change_happened).bool(),self.sign_change_happened)
         
         
         # Stay in disturbance mode if last disturbance within past 50 steps
 
         mask_within_period = (self.t - self.last_disturbance_t <= self.period_step)
-        current_step = torch.full_like(self.last_disturbance_t,int(self.t))
+        current_step = self.t
         #sign_change = (current_step%40-1==0) 
         #sign_change = (self.v_beta_prev * v_beta <= 0) & () & (~self.sign_change_happened)
-
-        
         sign_change =(self.v_beta_prev * v_beta <= 0) & (current_step>self.last_disturbance_t) & (~self.sign_change_happened)  & (mask_within_period)
 
         self.sign_change_happened = torch.where(sign_change,torch.ones_like(self.sign_change_happened).bool(),self.sign_change_happened)
@@ -200,6 +229,9 @@ class PerfBoostController(nn.Module):
         
         # logical update: still disturbance if within period and no zero-crossing yet
         still_active = mask_within_period & (~self.sign_change_happened)
+        if self.hold_steps is not None:
+            # fixed post-fault window instead of "until the next zero crossing"
+            still_active = (self.last_disturbance_t >= 0) & ((self.t - self.last_disturbance_t) <= self.hold_steps)
         #still_active = mask_within_period
         """if still_active.any():
             print("Sign change detected at time step:", self.t)"""
@@ -220,7 +252,15 @@ class PerfBoostController(nn.Module):
         #Get the current error
         error_vdc = (input_t[:,:,0:1] - self.vdc_ref)  # shape = (self.batch_size, 1, 1)
         
-        ren_input = torch.cat((w_,dist_presence,v_norm_dist,vg_pu), dim=2)
+        if self.ren_input_mode == "delta":
+            # healthy grid voltage at this step (same phase convention as the dataset)
+            vg_nom = self.v_norm_nom * torch.stack((torch.cos(theta), torch.sin(theta))).to(vg.dtype).view(1, 1, 2)
+            dvg = (vg[:,:,0:2] - vg_nom) / self.Vbase                        # 0 when healthy
+            dvnorm = (v_norm - self.v_norm_nom) / self.Vbase                 # 0 when healthy
+            context = torch.cat((error_vdc / self.Vbase, pu_vals[:,:,1:3]), dim=2) * is_disturbance
+            ren_input = torch.cat((w_, context, dvnorm, dvg), dim=2)
+        else:
+            ren_input = torch.cat((w_,dist_presence,v_norm_dist,vg_pu), dim=2)
 
 
         mlp_input = torch.cat((w_[:,:,0:4],d,input_t), dim=2)
@@ -252,7 +292,7 @@ class PerfBoostController(nn.Module):
         self.last_input, self.last_output,self.last_d = input_t, output,d
         self.v_beta_prev = v_beta
         self.v_alpha_prev = v_alpha
-        self.t += 1
+        self.t = self.t + 1
 
         #print(output)
         #time.sleep(1)
@@ -285,6 +325,7 @@ class PerfBoostController(nn.Module):
         # Do NOT rewrap with nn.Parameter
         # Do NOT reassign via setattr
         self.c_ren._update_model_param()  # if this recomputes dependent stuff
+        self.c_ren.invalidate_cache()
 
     def set_parameters(self, param_dict):
         for name, value in param_dict.items():

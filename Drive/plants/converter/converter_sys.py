@@ -77,8 +77,9 @@ class Converter(torch.nn.Module):
         
         self.mg_max = 1/np.sqrt(2)
         self.mg_max = self.mg_max.astype(np.float32)
-
         self.mg_max_99 = torch.tensor([(self.mg_max*0.99).astype(np.float32)]).to(device)
+        self.mg_max = float(self.mg_max)   # python float (numpy scalars break torch.compile graphs)
+
 
         self.eye = torch.eye(2).to(device)
 
@@ -132,6 +133,7 @@ class Converter(torch.nn.Module):
         self.original_Qref = self.Qext
 
         self.vref = to_tensor(np.array([vref])).to(device)
+        self.vref_float = float(vref)   # python copy: avoids .item() (a sync / graph break) every step
 
         self.Lg_inv = to_tensor(self.Lg_inv).to(device)
         self.Z = to_tensor(self.Z).to(device)
@@ -159,7 +161,7 @@ class Converter(torch.nn.Module):
         self.vg_nom = 3150 # Nominal grid voltage in pu
         self.vdc_nom = 5000
 
-        self.sat_integrator = 2*self.vdc_nom/(omega_d**2*(l)*np.sqrt(2))  # Saturation limit for the integrator state
+        self.sat_integrator = float(2*self.vdc_nom/(omega_d**2*(l)*np.sqrt(2)))  # Saturation limit for the integrator state
 
         print(self.sat_integrator)
         #Matrix for disturbance
@@ -171,6 +173,7 @@ class Converter(torch.nn.Module):
         self.dw_coef = 1/M
         self.d_coef[1:3,1:3] = -self.Lg_inv
 
+        self.ss_init = None   # optional full steady-state snapshot used by rollout (see set_initial_state)
         self.J = to_tensor(np.array([[0, -1], [1, 0]]))
         self.J_inv = to_tensor(np.array([[1, 0], [0, -1]]))
         
@@ -277,7 +280,7 @@ class Converter(torch.nn.Module):
             idc = idc + i_dc * self.h  # Update the integrator state
             
 
-            idc_max = torch.clamp(idc_max, min=torch.zeros_like(i_dc), max=torch.full_like(idc_max, 1.2*self.igmax*self.vg_nom/self.vref.item()))  # Ensure idc_max is not greater than the maximum DC current
+            idc_max = torch.clamp(idc_max, min=torch.zeros_like(i_dc), max=torch.full_like(idc_max, 1.2*self.igmax*self.vg_nom/self.vref_float))  # Ensure idc_max is not greater than the maximum DC current
             idc = torch.clamp(idc, min=-idc_max, max=idc_max)
             P_dc = idc * self.vref  # Calculate the DC power 
             if in_controller:
@@ -685,16 +688,61 @@ class Converter(torch.nn.Module):
 
 
     
-    def rollout(self,controller,data: torch.Tensor, no_PB = False):
+    # names of the hidden (non-xs) states that define the plant's state between steps
+    HIDDEN_STATES = ('w_aug', 'w_aug_c', 'lpf_vdcerr', 'lpf_iff', 'lpf_vdcerr_c', 'lpf_iff_c', 'Qs')
+
+    def get_state_snapshot(self, xs_t: torch.Tensor, sample: int = 0):
+        """Full plant state after the last rollout step (xs_t = xs[:, -1:, :]) for one sample."""
+        snap = {'x': xs_t[sample:sample+1].detach().clone().cpu()}
+        for k in self.HIDDEN_STATES:
+            v = getattr(self, k)
+            if torch.is_tensor(v):
+                v = v[sample:sample+1] if v.shape[0] > 1 else v
+                v = v.detach().clone().cpu()
+            snap[k] = v
+        return snap
+
+    def set_initial_state(self, snapshot):
+        """Start every rollout from this snapshot (dict from get_state_snapshot, or a path to a
+        torch.save'd one). The snapshot must be taken at a step that is a multiple of one grid
+        period, so that it matches the grid phase at t=0. None = original hard-coded start."""
+        if isinstance(snapshot, str):
+            snapshot = torch.load(snapshot, weights_only=False)
+        self.ss_init = snapshot
+
+    def _step(self, controller, x_t, u_t, w_t, d_prev, d_t, vg_t, no_PB):
+        """One closed-loop time step (plant, then controller). Kept as a single function so
+        it can be compiled with enable_compile()."""
+        x_t = self.forward(x_t, u_t, w_t, d_prev, no_PB)
+        u_t = controller.forward(x_t, d_t, vg_t, no_PB=no_PB)
+        return x_t, u_t, self.d_mech, self.u_cont, self.igs, self.iff, self.mgig, self.Pmax, self.tau_m
+
+    @property
+    def step_fn(self):
+        return getattr(self, '_compiled_step', None) or self._step
+
+    def enable_compile(self, **compile_kwargs):
+        """Use torch.compile for the per-step function (None to disable)."""
+        if compile_kwargs.get('disable', False):
+            self._compiled_step = None
+        else:
+            self._compiled_step = torch.compile(self._step, **compile_kwargs)
+
+    def rollout(self,controller,data: torch.Tensor, no_PB = False, grad_start = 0):
         """
         rollout with state-feedback controller
 
         Args:
             - controller: state-feedback controller
             - data (torch.Tensor): batch of disturbance samples, with shape (batch_size, T, state_dim)
+            - no_PB (bool): run the base controller only.
+            - grad_start (int): steps t < grad_start are simulated without autograd (warm-up).
+              The loss can still be evaluated on them, but they contribute no gradient and
+              take no graph memory. 0 (default) = full backpropagation through time.
         """
 
-        controller.reset(data.shape[0])
+        controller.reset()
+        grad_enabled = torch.is_grad_enabled()   # respect an outer torch.no_grad()
 
         self.Qref = self.original_Qref 
         w = data[:,:,:self.state_dim]
@@ -738,6 +786,17 @@ class Converter(torch.nn.Module):
 
         self.lpf_iff_c = 1129.7187500000
         self.lpf_vdcerr_c = -0.0438209772
+
+        if self.ss_init is not None:
+            # full steady-state start: plant state xs plus all hidden filter/mechanical states
+            n = xs.shape[0]
+            xs[:, 0:1, :] = self.ss_init['x'].to(device).expand(n, 1, -1)
+            for k in self.HIDDEN_STATES:
+                v = self.ss_init[k]
+                if torch.is_tensor(v):
+                    v = v.to(device)
+                    v = v.expand(n, *v.shape[1:]).clone() if v.shape[0] == 1 else v.clone()
+                setattr(self, k, v)
         
         d_mech = torch.zeros(xs.shape[0],1,1).to(device)
         self.P_max = torch.zeros(xs.shape[0],1,1).to(device)
@@ -746,98 +805,51 @@ class Converter(torch.nn.Module):
         self.tm = torch.zeros(xs.shape[0],1,1).to(device)
 
 
-
         self.Q_ref_e = torch.zeros(xs.shape[0],1,1).to(device)
 
         vg = self.vg.repeat(xs.shape[0],1,1).to(device)
-        u_PB = controller.forward(xs[:, 0:1, :],d[:, 0:1, :],vg,init = True)
-        #u_PB = torch.zeros(xs.shape[0],1,2)  # Set u_PB to zero for testing purposes
-        uuu = u_PB.clone().detach()
+        with torch.set_grad_enabled(grad_enabled and grad_start <= 0):
+            u_PB = controller.forward(xs[:, 0:1, :],d[:, 0:1, :],vg,init = True)
         u_cont = torch.zeros(xs.shape[0],1,2).to(device)
-        self.ig_ref = torch.zeros(xs.shape[0],1,2).to(device)
-        self.iff_traj = torch.zeros(xs.shape[0],1,1).to(device)
-        self.mgo = torch.zeros(xs.shape[0],1,1).to(device)
 
+        # Per-step results are collected in lists and concatenated once at the end:
+        # torch.cat inside the loop copies the whole trajectory every step (O(T^2)).
+        xs_l, u_PB_l, u_cont_l, d_mech_l = [xs], [u_PB], [u_cont], [d_mech]
+        ig_ref_l = [torch.zeros(xs.shape[0],1,2).to(device)]
+        iff_l = [torch.zeros(xs.shape[0],1,1).to(device)]
+        mgo_l = [torch.zeros(xs.shape[0],1,1).to(device)]
+        P_max_l, tm_l = [self.P_max], [self.tm]
+
+        x_t, u_t = xs, u_PB
+        step = self.step_fn
         for t in range(1, data.shape[1]):
-            """
-                        if t < 4:
-                print(xs[0,t-1,:])
-                if t>=1 and t<2000:
-                w = 2*np.pi*50
-            
-                self.vg[:,0] = np.sqrt(2/3)*self.original_vg[0,0]*(1-(1/2)*np.cos(2*w*t*self.h))
-                self.vg[:,1] = np.sqrt(2/3)*self.original_vg[0,0]*(1/2)*np.sin(2*w*t*self.h)
-            else:
-                self.vg = self.original_vg.clone()
-        
-            """
+            with torch.set_grad_enabled(grad_enabled and t >= grad_start):
+                (x_t, u_t, d_mech_t, u_cont_t, igs_t, iff_t, mgig_t, Pmax_t, tau_m_t) = step(
+                    controller, x_t, u_t, w[:, t:t+1, :], d[:, t-1:t, :], d[:, t:t+1, :],
+                    data[:,t:t+1,self.state_dim+2:self.state_dim+4], no_PB)
 
-            xs = torch.cat(
-                (
-                    xs,
-                    self.forward(xs[:, t-1:t, :],u_PB[:, t-1:t, :],w[:, t:t+1, :],d[:, t-1:t, :],no_PB)
-                    ),
-                1
-            )
+            xs_l.append(x_t)
+            u_PB_l.append(u_t)
+            d_mech_l.append(d_mech_t)
+            u_cont_l.append(u_cont_t)
+            ig_ref_l.append(igs_t)
+            iff_l.append(iff_t)
+            mgo_l.append(mgig_t)
+            P_max_l.append(Pmax_t)
+            tm_l.append(tau_m_t)
 
-
-            d_mech = torch.cat(
-                (d_mech, self.d_mech),
-                1
-            )
-            
-            
-
-            vg = torch.cat(
-                (vg, data[:,t:t+1,self.state_dim+2:self.state_dim+4]),
-                1
-            )
-
-            u_PB = torch.cat(
-                (u_PB, controller.forward(xs[:, t:t+1, :],d[:, t:t+1, :],data[:,t:t+1,self.state_dim+2:self.state_dim+4], no_PB=no_PB)),
-                1
-            )
-            """u_PB = torch.cat(
-                (u_PB, torch.zeros_like(uuu)),
-                1
-            )"""
-
-            u_cont = torch.cat(
-                (u_cont, self.u_cont),
-                1
-            )
-
-            self.ig_ref = torch.cat(
-                (self.ig_ref,self.igs),
-                1
-            )
-
-            self.iff_traj = torch.cat(
-                (self.iff_traj,self.iff),
-                1
-            )
-
-            self.mgo = torch.cat(
-                (self.mgo,self.mgig),
-                1
-            )
-
-            self.P_max = torch.cat(
-                (self.P_max,self.Pmax),
-                1
-            )
-            
-            self.tm = torch.cat(
-                (self.tm,self.tau_m),
-                1
-            )
-
-             
-
-            
+        xs = torch.cat(xs_l, 1)
+        u_PB = torch.cat(u_PB_l, 1)
+        u_cont = torch.cat(u_cont_l, 1)
+        d_mech = torch.cat(d_mech_l, 1)
+        self.ig_ref = torch.cat(ig_ref_l, 1)
+        self.iff_traj = torch.cat(iff_l, 1)
+        self.mgo = torch.cat(mgo_l, 1)
+        self.P_max = torch.cat(P_max_l, 1)
+        self.tm = torch.cat(tm_l, 1)
 
 
-        controller.reset(data.shape[0])
+        controller.reset()
 
         #dxref = dxref     ##
         return xs, u_cont,u_PB,d_mech

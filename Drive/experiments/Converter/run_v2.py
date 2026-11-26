@@ -153,15 +153,24 @@ logger.info(msg)
 
 # ------------ 1. Dataset ------------
 dataset = ConverterDataset(
-    random_seed=args.random_seed, horizon=args.horizon, h=h, n_phases_lost=args.phase_loss
+    random_seed=args.random_seed, horizon=args.horizon, h=h, n_phases_lost=args.phase_loss,
+    fault_t0=args.fault_t0, fault_length=args.fault_length,
+    fault_start_angle=args.fault_start_angle, random_start_angle=args.random_start_angle,
+    fault_end_angle=args.fault_end_angle, random_end_angle=args.random_end_angle,
 )
 
 
 # divide to train and test
 train_data, test_data = dataset.get_data(num_train_samples=args.num_rollouts, num_test_samples=30)
 train_data, test_data = train_data.to(device), test_data.to(device)
+if not (args.random_start_angle or args.random_end_angle):
+    _fs, _fe = dataset.fault_times(1)
+    logger.info('Fault: start step %i (%.1f deg), end step %i (%.1f deg)' % (
+        int(_fs[0]), dataset.step_to_angle(int(_fs[0])), int(_fe[0]), dataset.step_to_angle(int(_fe[0]))))
 train_data = train_data[:,:args.train_horizon,:]
 test_data = test_data[:,:args.horizon,:]
+
+
 
 vg = 3150 
 for t in range(test_data.shape[1]):
@@ -190,22 +199,33 @@ for t in range(test_data.shape[1]):
     test_data[:,t,4+2] = v_alpha
     test_data[:,t,4+3] = v_beta
 
-train_dataloader = DataLoader(train_data, batch_size=args.num_rollouts, shuffle=False) 
+# minibatches of --batch-size rollouts, reshuffled every epoch (previously: one full batch per epoch)
+train_dataloader = DataLoader(train_data, batch_size=args.batch_size, shuffle=True)
 
 # ------------ 2. Plant ------------
 
 sys  = Converter(x0,wref,vref,qref,h,m,d,c,g,lg,z,l,base_values,Ared,Bred,Cred,Ered)
 
 sys = sys.to(device)
+if args.ss_init.lower() != 'none':
+    ss_path = args.ss_init if os.path.isabs(args.ss_init) else os.path.join(here, args.ss_init)
+    if not os.path.isfile(ss_path):
+        raise FileNotFoundError(f"{ss_path} not found: run compute_steady_state.py first, or pass --ss-init none")
+    sys.set_initial_state(ss_path)
+    logger.info('Starting rollouts from steady-state snapshot %s' % ss_path)
 print("AAaaaaaaaah")
+print()
 # ------------ 3. Controller ------------
+# input/window options; stored in the checkpoints so evaluation scripts can rebuild the same controller
+CTL_CFG = {'ren_input_mode': args.ren_input, 'hold_steps': args.hold_steps if args.hold_steps >= 0 else None, 'init_impulse': False}
 ctl = PerfBoostController(
     noiseless_forward=sys.noiseless_forward,
     input_init=sys.x0, output_init=sys.u_init,d_init=sys.d,
     dim_internal=args.dim_internal, dim_nl=args.l,
     vdc_ref = vref,Q_ref=qref,batch_size=args.batch_size,
     initialization_std=args.cont_init_std,
-    output_amplification=20,contraction_rate_lb=1
+    output_amplification=20,contraction_rate_lb=1,
+    **CTL_CFG,
 ).to(device)
 
 """load_folder = os.path.join(save_path, 'perf_boost_10_29_18_29_47')
@@ -236,7 +256,8 @@ msg = 'Rolling out the base controller'
 logger.info(msg)
 
 
-x_log_base,us,u_PB,d_mech = sys.rollout(ctl,train_data, no_PB=True)
+with torch.no_grad():   # reference only: no autograd graph (would be ~20 GB for 1000 x 3800 steps)
+    x_log_base,us,u_PB,d_mech = sys.rollout(ctl,train_data, no_PB=True)
 Q_ref_base = sys.Q_ref_e.cpu().detach().numpy()
 
 
@@ -245,6 +266,9 @@ loss_base = loss_fn.forward(x_log_base, us)
 
 msg = 'Base controller loss: %.2f' % (loss_base[0][0].item())
 logger.info(msg)
+if args.normalize_loss:
+    loss_fn.loss_scale = loss_base[0][0].item()
+    logger.info('Loss normalized by the base controller loss (%.2f): all losses below are relative, 1.0 = base controller' % loss_fn.loss_scale)
 
 
 
@@ -260,6 +284,7 @@ np.random.set_state(params['rng_states']['numpy'])
 """
 
 loss_log = []
+grad_norm_log = []
 
 
 # ------------ 6. Training ------------
@@ -271,20 +296,25 @@ for epoch in range(1+args.epochs):
     for train_data_batch in train_dataloader:
         optimizer.zero_grad()
 
-        # simulate over horizon steps
-        x_log, u_log, _ ,_= sys.rollout(controller=ctl, data=train_data_batch)
+        # simulate over horizon steps (no autograd before args.grad_start)
+        x_log, u_log, _ ,_= sys.rollout(controller=ctl, data=train_data_batch, grad_start=args.grad_start)
 
         # loss of this rollout
         loss = loss_fn.forward(x_log[:,:,:], u_log[:,:,:])
+        if not torch.isfinite(loss).all():
+            logger.info('Epoch %i: non-finite loss (%s), skipping update' % (epoch, loss.item()))
+            continue
         loss.backward()
 
+        # total grad norm (clipped if --grad-clip > 0); skip the step if it is not finite
         grad_norm = torch.nn.utils.clip_grad_norm_(
-            ctl.parameters(), max_norm=1.0
-        )
-
+            ctl.parameters(), max_norm=args.grad_clip if args.grad_clip > 0 else float('inf'))
+        if not torch.isfinite(grad_norm):
+            logger.info('Epoch %i: non-finite grad norm, skipping update' % epoch)
+            optimizer.zero_grad()
+            continue
+        grad_norm_log.append(grad_norm.item())
         optimizer.step()
-
-
 
 
 
@@ -293,7 +323,10 @@ for epoch in range(1+args.epochs):
     # print info
     if epoch%args.log_epoch == 0:
         print('---------------')
-        msg = 'Epoch: %i --- TRAIN LOSS : %.2f'% (epoch, loss)
+        msg = 'Epoch: %i --- TRAIN LOSS : %.4g'% (epoch, loss)
+        if grad_norm_log:
+            recent = grad_norm_log[-args.log_epoch:]
+            msg += ' --- grad norm (last %i): mean %.3e, max %.3e' % (len(recent), np.mean(recent), np.max(recent))
         #msg +='--- Loss xh : %.2f ---  loss ul: %.2f---  loss uh: %.2f'% (loss_xh, loss_ul, loss_uh)
         if args.return_best:
             # rollout the current controller on the valid data
@@ -309,9 +342,9 @@ for epoch in range(1+args.epochs):
                 # loss of the valid data
                 loss_valid = loss_fn.forward(x_log_valid, u_log_valid)
 
-            msg += ' ---||---  TESTING LOSS: %.2f ---||--- Vref Loss: %.2f ---||--- Vmin loss %.2f ---||--- Imax loss %.2f'  % (
+            msg += ' ---||---  TESTING LOSS: %.4g ---||--- Vref Loss: %.4g ---||--- Vmin loss %.4g ---||--- Imax loss %.4g'  % (
                 loss_valid, loss_fn.loss_vref, loss_fn.loss_vmin, loss_fn.loss_imax) 
-            msg += ' --- grad norm: %.2f' % (grad_norm)
+            
             """msg += ', gamma: %.2f ' % (
                 ctl.c_ren.sg**2)"""
             # compare with the best valid loss
@@ -326,7 +359,7 @@ for epoch in range(1+args.epochs):
 
                 save_params = {
                     'epoch': epoch,
-                    "REN":best_params, "MLP": best_params_MLP,
+                    "REN":best_params, "MLP": best_params_MLP, "ctl_cfg": CTL_CFG,
                     'optimizer_state_dict': optimizer.state_dict(),
                     'rng_states': {
                         'torch': torch.get_rng_state(),
@@ -347,7 +380,7 @@ if args.return_best:
     ctl.set_parameters_as_vector(best_params)
     ctl.set_MLP_parameters(best_params_MLP)
 
-    save_params = {"REN":best_params, "MLP": best_params_MLP}
+    save_params = {"REN":best_params, "MLP": best_params_MLP, "ctl_cfg": CTL_CFG}
 
     # Save the best parameters
     torch.save(save_params, os.path.join(save_folder, 'best_controller_params.pth'))
@@ -358,8 +391,8 @@ with torch.no_grad():
         controller=ctl, data=train_data, no_PB=False
     )
     test_loss = loss_fn.forward(x_log_test, u_log_test)[0][0].item()
-    print(f"\n TEST loss: {test_loss:.2f}")  ##
-    msg = '\n TEST loss: %.2f' % (test_loss)
+    print(f"\n TEST loss: {test_loss:.4g}")  ##
+    msg = '\n TEST loss: %.4g' % (test_loss)
     logger.info(msg)
 
 

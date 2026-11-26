@@ -1,12 +1,9 @@
-import path
+import os
 import sys
 import torch.nn.functional as F
 
-# directory reach
-directory = path.Path(__file__).absolute()
- 
-# setting path
-sys.path.append(directory.parent.parent)
+# make the repo root importable (for config, assistive_functions)
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch
 from config import device
@@ -15,25 +12,19 @@ from assistive_functions import to_tensor
 
 
 class ConverterLoss():
-    def __init__(self, R,Q_Q,Q_vdc,x_min, yref,imax,alpha_v_max=None,alpha_i_max=None ):
+    def __init__(self, R,Q_Q,Q_vdc,x_min, yref,imax,alpha_v_max=None,alpha_i_max=None, loss_scale=1.0):
+        # the total loss and the logged components are divided by loss_scale
+        # (e.g. the base controller's loss, so that 1.0 = as good as the base controller)
+        self.loss_scale = loss_scale
 
         self.vmat =(torch.tensor([3000,0])@torch.tensor([[0,-1],[1,0]])).float().to(device)
-        self.Ibase = 2222.2
-        self.Vbase = 5000
-        """self.imax = imax/self.Ibase
-        self.alpha_v_max = alpha_v_max
-        self.alpha_i_max = alpha_i_max
-        self.vmin = (0.98*5000)/self.Vbase
-        self.vmax = (1.02*5000)/self.Vbase"""
-        
 
         self.imax = imax
         self.alpha_v_max = alpha_v_max
         self.alpha_i_max = alpha_i_max
-        self.vmin = (0.98*5000)
-        self.vmax = (1.02*5000)
+        self.vmin = 0.98*5000
+        self.vmax = 1.02*5000
         
-
         self.xmin = to_tensor(x_min).to(device)
         self.yref = yref
         self.Q_Q = to_tensor(Q_Q)
@@ -61,7 +52,6 @@ class ConverterLoss():
         Q_batch = F.linear(xs[:,:,1:3],self.vmat).reshape((xs.shape[0],xs.shape[1],1,1))
 
         # Extract the last two elements along the state_dim axis
-        #i_g = xs[:,:, 1:3]/self.Ibase  # Shape: (S, T, 2)
         i_g = xs[:,:, 1:3]  # Shape: (S, T, 2)
 
         # Compute the 2-norm along the last dimension (state_dim)
@@ -80,12 +70,8 @@ class ConverterLoss():
                 e_Q
             )   # shape = (S, T, 1, 1)
         
-        """e_vdc = (x_batch[:,:,0:1,:]-self.yref[0])/self.Vbase
-        v_dc = x_batch[:,:,0:1,:]/self.Vbase"""
-
-        e_vdc = (x_batch[:,:,0:1,:]-self.yref[0])
+        e_vdc = x_batch[:,:,0:1,:]-self.yref[0]
         v_dc = x_batch[:,:,0:1,:]
-
         evTQev = self.Q_vdc * torch.matmul(
             e_vdc.transpose(-1, -2),
             e_vdc
@@ -111,11 +97,11 @@ class ConverterLoss():
             loss_imax = self.alpha_i_max * self.f_upper_bound_i(i_norm_batch) # shape = (S, 1, 1)
 
         loss_val =  loss_ev  + loss_vmax + loss_vmin + loss_imax
-        loss_val = torch.sum(loss_val, 0)/xs.shape[0] 
-        self.loss_vref = loss_ev.mean().item()
-        self.loss_vmax = loss_vmax.mean().item()
-        self.loss_vmin = loss_vmin.mean().item()
-        self.loss_imax = loss_imax.mean().item()
+        loss_val = torch.sum(loss_val, 0)/xs.shape[0] / self.loss_scale
+        self.loss_vref = loss_ev.mean().item() / self.loss_scale
+        self.loss_vmax = loss_vmax.mean().item() / self.loss_scale
+        self.loss_vmin = loss_vmin.mean().item() / self.loss_scale
+        self.loss_imax = loss_imax.mean().item() / self.loss_scale
         return loss_val   
 
         

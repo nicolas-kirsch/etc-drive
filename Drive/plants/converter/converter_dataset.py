@@ -5,13 +5,66 @@ from plants import CostumDataset
 import matplotlib.pyplot as plt
 
 class ConverterDataset(CostumDataset):
-    def __init__(self, random_seed, horizon, h,n_phases_lost=2):
+    def __init__(self, random_seed, horizon, h, n_phases_lost=2,
+                 fault_t0=300, fault_length=1810,
+                 fault_start_angle=None, random_start_angle=False,
+                 fault_end_angle=None, random_end_angle=False):
+        """
+        Fault timing (steps of h; one 50 Hz period = 80 steps; angle 0 deg = peak of v_a):
+            fault_t0:           earliest fault start step (fault is active for t_start <= t < t_end).
+            fault_length:       nominal fault length in steps.
+            fault_start_angle:  None -> start exactly at fault_t0 (default: 300 -> 270 deg).
+                                float deg -> first step >= fault_t0 at that grid angle.
+            random_start_angle: True -> per-sample start uniformly over one period after fault_t0
+                                (overrides fault_start_angle).
+            fault_end_angle:    None -> end at t_start + fault_length.
+                                float deg -> first step >= t_start + fault_length at that angle.
+            random_end_angle:   True -> per-sample extra length uniform in [0, 80) steps
+                                (overrides fault_end_angle).
+        Defaults reproduce the previous dataset (start 300, end 2110).
+        """
         # experiment and file names
         exp_name = 'Converter'
         file_name = 'data_T'+str(horizon)+'_RS'+str(random_seed)+'.pkl'
         self.h = h
         self.n_phases_lost = n_phases_lost
+        self.fault_t0 = fault_t0
+        self.fault_length = fault_length
+        self.fault_start_angle = fault_start_angle
+        self.random_start_angle = random_start_angle
+        self.fault_end_angle = fault_end_angle
+        self.random_end_angle = random_end_angle
         super().__init__(random_seed=random_seed, horizon=horizon, exp_name=exp_name, file_name=file_name)
+
+    @staticmethod
+    def angle_to_step(angle_deg, t_min, period=80):
+        """First step >= t_min whose grid angle (0 deg = peak of v_a) is angle_deg."""
+        k = int(round((angle_deg % 360) / 360 * period)) % period
+        return t_min + (k - t_min) % period
+
+    @staticmethod
+    def step_to_angle(t, period=80):
+        return (t % period) / period * 360
+
+    def fault_times(self, n):
+        """Per-sample fault start/end steps (fault active for start <= t < end)."""
+        period = int(round(1 / (50 * self.h)))   # 80 steps
+
+        if self.random_start_angle:
+            starts = self.fault_t0 + torch.randint(0, period, (n,))
+        elif self.fault_start_angle is not None:
+            starts = torch.full((n,), self.angle_to_step(self.fault_start_angle, self.fault_t0, period))
+        else:
+            starts = torch.full((n,), self.fault_t0)
+
+        nominal_ends = starts + self.fault_length
+        if self.random_end_angle:
+            ends = nominal_ends + torch.randint(0, period, (n,))
+        elif self.fault_end_angle is not None:
+            ends = torch.tensor([self.angle_to_step(self.fault_end_angle, int(e), period) for e in nominal_ends])
+        else:
+            ends = nominal_ends
+        return starts, ends
 
     def _generate_data(self, num_samples):
         # generate data
@@ -54,7 +107,7 @@ class ConverterDataset(CostumDataset):
         data_x0 = torch.tensor([1.0000e+0*w_base,1.0000e+00*V_base,0,  0])
         #data_x0 = torch.tensor([0,0,0,  0])
         d[:, 0, :n_w] = data_x0
-        d[:,1:,n_w] = -0.95*Tmax
+        d[:,:,n_w] = -0.95*Tmax   # load torque from t=0 (the first plant step uses d[:,0])
 
         ###Add the vg data###
         vg = 3150  # vg in pu
@@ -64,7 +117,6 @@ class ConverterDataset(CostumDataset):
         print(int(np.floor(num_samples/2)))
         offset = torch.rand(d.shape[0])
         offset[:] = 0
-
         # Shuffle the offset tensor
         offset = offset[torch.randperm(offset.size(0))]
 
@@ -72,9 +124,7 @@ class ConverterDataset(CostumDataset):
         tri_offset = torch.ones((d.shape[0],3))
 
         if self.n_phases_lost == 1:
-            tri_offset[:data_third,0] = offset[:data_third]
-            tri_offset[data_third:data_third*2,1] = offset[data_third:data_third*2]
-            tri_offset[data_third*2:,2] = offset[data_third*2:]
+            tri_offset[:,2] = offset
         elif self.n_phases_lost == 2:
             print("Quaqua")
             tri_offset[:,2] = offset
@@ -104,16 +154,8 @@ class ConverterDataset(CostumDataset):
         vb_full = torch.zeros((d.shape[0],d.shape[1],1))
         vc_full = torch.zeros((d.shape[0],d.shape[1],1))
 
-        t_start = 300
-        one_phase_in_timesteps = 80
-        length_fault = 1860
-
-        # Randomize fault start times per sample
-        fault_starts = torch.full((d.shape[0],), t_start)
-        #delta_t_end = torch.randint(0, one_phase_in_timesteps, (d.shape[0],))
-        #delta_t_end[:] = 10  # First 20 samples have fixed fault duration
-        fault_ends = fault_starts + length_fault
-        #fault_ends[:20] = t_start + length_fault  # First 20 samples have fixed fault end time
+        fault_starts, fault_ends = self.fault_times(d.shape[0])
+        self.fault_starts, self.fault_ends = fault_starts, fault_ends
         
         for t in range(d.shape[1]):
             theta = w * t * h
@@ -175,7 +217,7 @@ class ConverterDataset(CostumDataset):
         plt.show()
         """
 
-        n_plot = 10
+        """n_plot = 5
         sample_ids = torch.randint(0, d.shape[0], (n_plot,))
 
         t = torch.arange(d.shape[1]) * h
@@ -196,7 +238,7 @@ class ConverterDataset(CostumDataset):
 
         plt.xlabel("Time [s]")
         plt.tight_layout()
-        plt.show()
+        plt.show()"""
         # Create a figure with a 2x2 grid of subplots
         
 

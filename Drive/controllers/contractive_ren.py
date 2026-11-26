@@ -116,6 +116,23 @@ class ContractiveREN(nn.Module):
         self.D11 = -torch.tril(H22, diagonal=-1)
         self.C1 = -H21
 
+    def invalidate_cache(self):
+        """Drop the cached REN matrices. Call whenever the parameters may have changed
+        (PerfBoostController.reset() does this at the start of every rollout)."""
+        self._cache_valid = False
+        self._cache_grad = False
+
+    def _ensure_cache(self):
+        """The REN matrices depend only on the parameters, so they are computed once per
+        rollout instead of at every time step. Rebuilt if the cache was made without autograd
+        and autograd is now on (e.g. the no-grad warm-up of rollout(grad_start>0)), so that
+        gradients still reach the parameters."""
+        if not getattr(self, '_cache_valid', False) or (torch.is_grad_enabled() and not self._cache_grad):
+            self._update_model_param()
+            self.E_inv = self.E.inverse()
+            self._cache_valid = True
+            self._cache_grad = torch.is_grad_enabled()
+
     def forward(self, u_in):
         """
         Forward pass of REN.
@@ -126,8 +143,8 @@ class ContractiveREN(nn.Module):
         Return:
             y_out (torch.Tensor): Output with (batch_size, 1, self.dim_out).
         """
-        # update non-trainable model params
-        self._update_model_param()
+        # non-trainable model params, cached per rollout (see _ensure_cache)
+        self._ensure_cache()
 
         batch_size = u_in.shape[0]
 
@@ -142,7 +159,7 @@ class ContractiveREN(nn.Module):
         # compute next state using Eq. 18
         self.x = F.linear(
             F.linear(self.x, self.F) + F.linear(w, self.B1) + F.linear(u_in, self.B2),#+ self.b_xi,
-            self.E.inverse())
+            self.E_inv)
 
         # compute output
         y_out = F.linear(self.x, self.C2) + F.linear(w, self.D21) + F.linear(u_in, self.D22)#+ self.b_y

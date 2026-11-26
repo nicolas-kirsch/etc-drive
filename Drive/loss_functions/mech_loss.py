@@ -1,11 +1,8 @@
-import path
+import os
 import sys
- 
-# directory reach
-directory = path.Path(__file__).absolute()
- 
-# setting path
-sys.path.append(directory.parent.parent)
+
+# make the repo root importable (for config, assistive_functions)
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch
 from config import device

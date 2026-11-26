@@ -29,8 +29,12 @@ import torch.nn.functional as F
 # ----- SET UP LOGGER -----
 now = datetime.now().strftime("%m_%d_%H_%M_%S")
 save_path = os.path.join(BASE_DIR, 'experiments', 'Converter', 'saved_results')
-save_folder = os.path.join(save_path, '1_phases_lost/perf_boost_01_16_22_49_04')
-params = torch.load(os.path.join(save_folder, 'best_controller_params_epoch_2450.pth'),weights_only=False)
+save_folder = os.path.join(save_path, '1_phases_lost/perf_boost_10_23_11_32_45')
+#save_folder = os.path.join(save_path, '1_phases_lost/perf_boost_10_27_21_03_25')
+
+#save_folder = os.path.join(save_path, '1_phases_lost/perf_boost_11_03_10_54_16')
+
+params = torch.load(os.path.join(save_folder, 'best_controller_params.pth'),weights_only=False)
 
 
 
@@ -148,24 +152,17 @@ for t in range(test_data.shape[1]):
         vb_loss = offset * vb
         vc_loss = offset * vc
     elif t > 8060 and t < 9660:
-        va_loss = 0.4 * va
-        vb_loss = 0.4 * vb
-        vc_loss = 0.4 * vc
+        va_loss = 0.1 * va
+        vb_loss = 0.1 * vb
+        vc_loss = 0.1 * vc
     else: 
         va_loss =  torch.full_like(offset,va)
         vb_loss =  torch.full_like(offset,vb)
         vc_loss =  torch.full_like(offset,vc)
 
 
-    
-    v_alpha = (2/3) * (va_loss - 0.5*vb - 0.5*vc)
-    v_beta  = (2/3) * ((np.sqrt(3)/2)*vb - (np.sqrt(3)/2)*vc)
-
-    """v_alpha = (2/3) * (va - 0.5*vb - 0.5*vc_loss)
-    v_beta  = (2/3) * ((np.sqrt(3)/2)*vb - (np.sqrt(3)/2)*vc_loss)"""
-
-    """v_alpha = (2/3) * (va - 0.5*vb_loss - 0.5*vc)
-    v_beta  = (2/3) * ((np.sqrt(3)/2)*vb_loss - (np.sqrt(3)/2)*vc)"""
+    v_alpha = (2/3) * (va - 0.5*vb - 0.5*vc_loss)
+    v_beta  = (2/3) * ((np.sqrt(3)/2)*vb - (np.sqrt(3)/2)*vc_loss)
 
     test_data[:,t,4+2] = v_alpha
     test_data[:,t,4+3] = v_beta
@@ -183,26 +180,27 @@ ctl = PerfBoostController(
     dim_internal=args.dim_internal, dim_nl=args.l,
     vdc_ref = vref,Q_ref=qref,batch_size=args.num_rollouts,
     initialization_std=args.cont_init_std,
-    output_amplification=20,contraction_rate_lb=1
+    output_amplification=20,contraction_rate_lb=1,
+    **params.get('ctl_cfg', {})
 ).to(device)
 
 ctl.set_parameters_as_vector(params["REN"])
 ctl.set_MLP_parameters(params["MLP"])
 
-
+print("Rolling out with base controller...")
 
 x_log_base,us,u_PB,d_mech = sys.rollout(ctl,test_data, no_PB=True)
 iff_base = sys.h/sys.C*sys.iff_traj[:,:,:].cpu().detach()
 mgig_base = sys.mgo
+
+print("Rolling out with rPB controller...")
+
+
 with torch.no_grad():
     x_log_test, u_log_test, pb,_ = sys.rollout(
         controller=ctl, data=test_data, no_PB=False
     )
 
-    """test_loss = loss_fn.forward(x_log_test, u_log_test)[0][0].item()
-    base_loss = loss_fn.forward(x_log_base, u_log_test)[0][0].item()"""
-    """print(f"\n TEST loss: {test_loss:.2f}")  ##
-    print(f"\n BASE loss: {base_loss:.2f}")  ##"""
 
 x_log_base = x_log_base.cpu().detach()
 vdc_log_base = x_log_base[1,:,0:1]
@@ -212,7 +210,7 @@ x_log_test = x_log_test.cpu().detach()
 vdc_log_test = x_log_test[1,:,0:1]
 
 
-
+print("Computing FFT...")
 
 # --- Compute FFT along time dimension ---
 
@@ -329,6 +327,33 @@ print("Top 5 frequency peaks rPB alpha:")
 for idx, val in zip(topk.indices[0], topk.values[0]):
     print(f"{freq_ig_test_a[idx].item():8.3f} Hz   amplitude = {val.item():.3f}")
 
+# --- Compute Total Harmonic Distortion (THD) ---
+def compute_thd(amplitude, freqs, fundamental_freq=50.0):
+    """THD (%) = sqrt(sum A_n^2, n>=2) / A_1 * 100, using the same rfft amplitude spectrum."""
+    freqs_np = freqs.numpy()
+    fund_idx = int(np.argmin(np.abs(freqs_np - fundamental_freq)))
+    fund_amp = amplitude[0, fund_idx, 0].item()
+    harmonic_power = 0.0
+    n = 2
+    while n * fundamental_freq <= freqs_np[-1]:
+        h_idx = int(np.argmin(np.abs(freqs_np - n * fundamental_freq)))
+        harmonic_power += amplitude[0, h_idx, 0].item() ** 2
+        n += 1
+    return np.sqrt(harmonic_power) / fund_amp * 100 if fund_amp > 0 else float('nan')
+
+print(amplitude_ig_test_b)
+
+thd_base_alpha = compute_thd(amplitude_ig_base_a, freq_ig_base_a)
+thd_base_beta  = compute_thd(amplitude_ig_base_b, freq_ig_base_b)
+thd_rpb_alpha  = compute_thd(amplitude_ig_test_a, freq_ig_test_a)
+thd_rpb_beta   = compute_thd(amplitude_ig_test_b, freq_ig_test_b)
+
+print("\n--- Total Harmonic Distortion (THD) ---")
+print(f"  Base - alpha: {thd_base_alpha:.2f}%")
+print(f"  Base - beta:  {thd_base_beta:.2f}%")
+print(f"  rPB  - alpha: {thd_rpb_alpha:.2f}%")
+print(f"  rPB  - beta:  {thd_rpb_beta:.2f}%")
+
 print(x_log_base[0,-1,:])
 print("idc",sys.lpf_idc)
 print("iff",sys.lpf_iff[0])
@@ -336,43 +361,36 @@ print("iff_C",sys.lpf_iff_c[0])
 print("vdc",sys.lpf_vdcerr[0])
 print("vdcerr",sys.lpf_vdcerr_c[0])
 
-
-
-
-"""# --- Plot ---
+# --- Plot ---
 plt.figure(figsize=(8, 4))
-plt.plot(freq_ig_test_b, amplitude_ig_test_b.squeeze(),label="Base controller with rPB",linewidth=10)
-plt.plot(freq_ig_base_b, amplitude_ig_base_b.squeeze(),label="Base controller only", linestyle='--',linewidth=10)
-#plt.title("Spectral analysis of the beta coordinate of the grid current with and without rPB")
-plt.xlabel("Frequency [Hz]",fontsize=23)
-plt.ylabel("Amplitude",fontsize=23)
-plt.xlim(0, 800)
-plt.legend(fontsize=25)
-plt.xticks(fontsize=18)
-plt.yticks(fontsize=18)
+plt.plot(freq_ig_test_b, amplitude_ig_test_b.squeeze(),label="Base and rPB")
+plt.plot(freq_ig_base_b, amplitude_ig_base_b.squeeze(),label="Only base", linestyle='--')
+plt.title("Spectral analysis of the beta coordinate of the grid current with and without rPB")
+plt.xlabel("Frequency [Hz]")
+plt.ylabel("Amplitude")
+plt.xlim(0, 1000)
+plt.legend()
 plt.grid(True)
 
 plt.figure(figsize=(8, 4))
-plt.plot(freq_ig_test_a, amplitude_ig_test_a.squeeze(),label="Base controller with rPB",linewidth=10)
-plt.plot(freq_ig_base_a, amplitude_ig_base_a.squeeze(),label="Base controller only", linestyle='--',linewidth=10)
-#plt.title("Spectral analysis of the alpha coordinate of the grid current with and without rPB")
-plt.xlabel("Frequency [Hz]",fontsize=23)
-plt.ylabel("Amplitude",fontsize=23)
-plt.xlim(0, 800)
-plt.legend(fontsize=25)
-plt.xticks(fontsize=18)
-plt.yticks(fontsize=18)
-plt.grid(True)"""
-
-"""plt.figure(figsize=(8, 4))
-plt.plot(freqs_pb, amplitude_pb.squeeze(),label="Base controller with rPB")
-plt.plot(freqs, amplitude.squeeze(),label="Base controller only", linestyle='--')
-plt.title("Spectral analysis of the DC bus voltage with and without rPB")
-plt.xlabel("Frequency [Hz]",fontsize='large')
-plt.ylabel("Amplitude",fontsize='large')
+plt.plot(freq_ig_test_a, amplitude_ig_test_a.squeeze(),label="Base and rPB")
+plt.plot(freq_ig_base_a, amplitude_ig_base_a.squeeze(),label="Only base", linestyle='--')
+plt.title("Spectral analysis of the alpha coordinate of the grid current with and without rPB")
+plt.xlabel("Frequency [Hz]")
+plt.ylabel("Amplitude")
 plt.xlim(0, 1000)
-plt.legend(fontsize='large')
-plt.grid(True)"""
+plt.legend()
+plt.grid(True)
+
+plt.figure(figsize=(8, 4))
+plt.plot(freqs_pb, amplitude_pb.squeeze(),label="Base and rPB")
+plt.plot(freqs, amplitude.squeeze(),label="Only base", linestyle='--')
+plt.title("Spectral analysis of the DC bus voltage with and without rPB")
+plt.xlabel("Frequency [Hz]")
+plt.ylabel("Amplitude")
+plt.xlim(0, 1000)
+plt.legend()
+plt.grid(True)
 
 plt.show()
 
@@ -408,59 +426,7 @@ mg_norm_test = torch.norm(u_log_test, dim=-1, keepdim=True)
 
 mg_norm = mg_norm[0,:,:]
 mg_norm_test = mg_norm_test[0,:,:]
-"""plt.figure(figsize=(12, 4))
-plt.plot(np.array(range(mg_norm_test.shape[0]))*h, mg_norm_test,label = "Base controller with rPB",linewidth=4)    
-plt.plot(np.array(range(mg_norm.shape[0]))*h, mg_norm,color = "#FF7F0E",label = "Base controller only",linewidth=4)
-plt.xticks(fontsize=20)
-plt.yticks(fontsize=20)
-plt.xlabel("Time (s)",fontsize=30)
-plt.ylabel(r"$||m_g||$",fontsize=30)
-plt.grid()
-plt.legend(fontsize=30)
-plt.show()"""
 
-
-
-"""plt.figure(figsize=(12, 4))
-plt.plot(np.array(range(vdc_log_base.shape[0]))*h, w_log_test, label="Base controller with rPB",linewidth=5)
-plt.plot(np.array(range(vdc_log_base.shape[0]))*h, w_log_base, color="#FF7F0E", label="Base controller only",linestyle = "--",linewidth=5)    
-plt.axhline(y=125.66, linestyle="--", color="teal", label=r"$w^{ref}$",linewidth=3)
-plt.xticks(fontsize=15)
-plt.yticks(fontsize=15)
-plt.xlabel("Time (s)",fontsize=20)
-plt.ylabel("Angular velocity (rad/s)",fontsize=20)
-plt.grid()
-plt.legend(fontsize=20)
-plt.show()
-
-t_max_a = P_max_a/w_log_base[0]
-t_max_a = torch.clamp(t_max_a, max=46691*1.05)    
-plt.figure(figsize=(12, 4))
-plt.plot(np.array(range(test_data.shape[1]))*h, tau_m,label = f"Control torque", linewidth=3)
-plt.plot(np.array(range(test_data.shape[1]))*h, t_max_a,label = f"Maximum possible torque",linestyle = "--", color= "red",alpha=0.9,linewidth=3)
-plt.xticks(fontsize=15)
-plt.yticks(fontsize=15)
-plt.xlabel("Time (s)",fontsize=20)
-plt.ylabel("Torque (Nm)",fontsize=20)
-plt.legend(fontsize=20)
-plt.grid()
-plt.show()"""
-
-# --- Plot ---
-"""plt.figure(figsize=(12, 4))
-plt.plot(np.array(range(vdc_log_base.shape[0]))*h, vdc_log_base, color="#FF7F0E", label="Base controller only")
-plt.plot(np.array(range(vdc_log_base.shape[0]))*h, vdc_log_test, label="Base controller with rPB")
-plt.axhline(y=5000, linestyle="--", color="teal", label=r"$v_{dc}^{ref}$",linewidth=5)
-plt.axhline(y=4870, linestyle="--", color="red", label=r"Acceptable range",linewidth=5)
-plt.axhline(y=5130, linestyle="--", color="red",linewidth=5)
-#plt.title("Vdc profile over the horizon")
-plt.xlabel("Time (s)",fontsize=25)
-plt.ylabel("Voltage (V)", fontsize=25)
-plt.legend(fontsize=23)
-plt.xticks(fontsize=22)
-plt.yticks(fontsize=22)
-plt.grid(True)
-plt.show()"""
 
 i_norm = torch.norm(ig_log_base, dim=-1, keepdim=True) 
 i_norm_test = torch.norm(ig_log_test, dim=-1, keepdim=True) 
@@ -471,85 +437,6 @@ mgig = sys.mgo
 
 iff = sys.h/sys.C*sys.iff_traj[:,:,:].cpu().detach()
 
-
-"""# --- Plot ---
-plt.figure(figsize=(12, 4))
-plt.plot(np.array(range(i_norm_test.shape[0]))*h,mgig_base[1,:,:],label="Base controller",)
-plt.plot(np.array(range(i_norm_test.shape[0]))*h, mgig[1,:,:],label="Base controller with rPB",)
-#plt.plot(np.array(range(i_norm_test.shape[0]))*h, -iff_base[1,:,:],label="Base controller",)
-#plt.plot(np.array(range(i_norm_test.shape[0]))*h, -iff[1,:,:],label="Base controller with rPB",)
-#plt.plot(np.array(range(i_norm.shape[0]))*h, i_norm,color = "#FF7F0E",linestyle = "--",label="Base controller only")
-#plt.plot(np.array(range(i_norm.shape[0]))*h,[imax]*len(np.array(range(i_norm.shape[0]))),linestyle = "--",color="red",label = r"$||I_g||_{max}$",linewidth=5)
-#plt.title("I Norm profile over the horizon")
-plt.xlabel("Time (s)",fontsize=25)
-#plt.ylabel(r"$||I_{g}||$ (A)",fontsize=25)
-plt.grid()
-plt.xlim(0.06,0.12)
-plt.xticks(fontsize=22)
-plt.yticks(fontsize=22)
-plt.legend(fontsize=15)
-
-plt.figure(figsize=(12, 4))
-plt.plot(np.array(range(i_norm_test.shape[0]))*h, ig_log_base,label=["ab","bb"],)
-plt.plot(np.array(range(i_norm_test.shape[0]))*h, ig_log_test,linestyle="--",label=["a","b"])
-
-#plt.plot(np.array(range(i_norm.shape[0]))*h, i_norm,color = "#FF7F0E",linestyle = "--",label="Base controller only")
-#plt.plot(np.array(range(i_norm.shape[0]))*h,[imax]*len(np.array(range(i_norm.shape[0]))),linestyle = "--",color="red",label = r"$||I_g||_{max}$",linewidth=5)
-#plt.title("I Norm profile over the horizon")
-plt.xlabel("Time (s)",fontsize=25)
-#plt.ylabel(r"$||I_{g}||$ (A)",fontsize=25)
-plt.grid()
-plt.xlim(0.06,0.12)
-plt.xticks(fontsize=22)
-plt.yticks(fontsize=22)
-plt.legend(fontsize=15)
-
-plt.figure(figsize=(12, 4))
-plt.plot(np.array(range(i_norm_test.shape[0]))*h, test_data[1,:,6],label="Base controller",)
-plt.plot(np.array(range(i_norm_test.shape[0]))*h, test_data[1,:,7],label="Base controller with rPB",)
-
-#plt.plot(np.array(range(i_norm.shape[0]))*h, i_norm,color = "#FF7F0E",linestyle = "--",label="Base controller only")
-#plt.plot(np.array(range(i_norm.shape[0]))*h,[imax]*len(np.array(range(i_norm.shape[0]))),linestyle = "--",color="red",label = r"$||I_g||_{max}$",linewidth=5)
-#plt.title("I Norm profile over the horizon")
-plt.xlabel("Time (s)",fontsize=25)
-#plt.ylabel(r"$||I_{g}||$ (A)",fontsize=25)
-plt.grid()
-plt.xlim(0.06,0.12)
-plt.xticks(fontsize=22)
-plt.yticks(fontsize=22)
-plt.legend(fontsize=15)
-
-
-plt.figure(figsize=(12, 4))
-plt.plot(np.array(range(i_norm_test.shape[0]))*h, vdc_log_base,label="Base controller",)
-plt.plot(np.array(range(i_norm_test.shape[0]))*h, vdc_log_test,label="Base controller with rPB",)
-
-#plt.plot(np.array(range(i_norm.shape[0]))*h, i_norm,color = "#FF7F0E",linestyle = "--",label="Base controller only")
-#plt.plot(np.array(range(i_norm.shape[0]))*h,[imax]*len(np.array(range(i_norm.shape[0]))),linestyle = "--",color="red",label = r"$||I_g||_{max}$",linewidth=5)
-#plt.title("I Norm profile over the horizon")
-plt.xlabel("Time (s)",fontsize=25)
-#plt.ylabel(r"$||I_{g}||$ (A)",fontsize=25)
-plt.grid()
-plt.xlim(0.06,0.12)
-plt.xticks(fontsize=22)
-plt.yticks(fontsize=22)
-plt.legend(fontsize=15)"""
-
-"""plt.figure(figsize=(12, 4))
-
-plt.axhline(y=1/np.sqrt(2), linestyle="--", color="red", label=r"$||m_g||_{max}$",linewidth=4)
-plt.plot(np.array(range(mg_norm_test.shape[0]))*h, mg_norm_test,label = "Base controller with rPB",linewidth=4)    
-plt.plot(np.array(range(mg_norm.shape[0]))*h, mg_norm,color = "#FF7F0E",label = "Base controller only",linewidth=4)
-plt.xticks(fontsize=20)
-plt.yticks(fontsize=20)
-plt.xlabel("Time (s)",fontsize=30)
-plt.ylabel(r"$||m_g||$",fontsize=30)
-plt.grid()
-plt.xlim(0.03,0.12)
-
-plt.legend(fontsize=25)
-
-plt.show()"""
 
 # Create a figure with a 2x2 grid of subplots
 fig, axs = plt.subplots(6, 2, figsize=(16, 8))
