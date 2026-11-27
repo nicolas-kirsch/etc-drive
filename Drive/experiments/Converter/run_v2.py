@@ -33,7 +33,8 @@ n_phase= str(args.phase_loss)+"_phases_lost"
 # ----- SET UP LOGGER -----
 now = datetime.now().strftime("%m_%d_%H_%M_%S")
 save_path = os.path.join(BASE_DIR, 'experiments', 'Converter', 'saved_results',n_phase)
-save_folder = os.path.join(save_path, 'perf_boost_'+now)
+phase_tag = ('_phase_' + ('all' if args.lost_phase == 'random' else args.lost_phase)) if args.phase_loss == 1 else ''
+save_folder = os.path.join(save_path, 'perf_boost_' + now + phase_tag)
 os.makedirs(save_folder)
 
 logging.basicConfig(filename=os.path.join(save_folder, 'log'), format='%(asctime)s %(message)s', filemode='w')
@@ -156,7 +157,7 @@ dataset = ConverterDataset(
     random_seed=args.random_seed, horizon=args.horizon, h=h, n_phases_lost=args.phase_loss,
     fault_t0=args.fault_t0, fault_length=args.fault_length,
     fault_start_angle=args.fault_start_angle, random_start_angle=args.random_start_angle,
-    fault_end_angle=args.fault_end_angle, random_end_angle=args.random_end_angle,
+    fault_end_angle=args.fault_end_angle, random_end_angle=args.random_end_angle, lost_phase=args.lost_phase,
 )
 
 
@@ -207,6 +208,10 @@ train_dataloader = DataLoader(train_data, batch_size=args.batch_size, shuffle=Tr
 sys  = Converter(x0,wref,vref,qref,h,m,d,c,g,lg,z,l,base_values,Ared,Bred,Cred,Ered)
 
 sys = sys.to(device)
+if args.rollout == 'functional':
+    sys.set_rollout_mode(functional=True, compile=args.compile)
+elif args.compile:
+    raise ValueError('--compile requires --rollout functional')
 if args.ss_init.lower() != 'none':
     ss_path = args.ss_init if os.path.isabs(args.ss_init) else os.path.join(here, args.ss_init)
     if not os.path.isfile(ss_path):
@@ -217,7 +222,8 @@ print("AAaaaaaaaah")
 print()
 # ------------ 3. Controller ------------
 # input/window options; stored in the checkpoints so evaluation scripts can rebuild the same controller
-CTL_CFG = {'ren_input_mode': args.ren_input, 'hold_steps': args.hold_steps if args.hold_steps >= 0 else None, 'init_impulse': False}
+CTL_CFG = {'ren_input_mode': args.ren_input, 'hold_steps': args.hold_steps if args.hold_steps >= 0 else None, 'init_impulse': False,
+           'mlp_input_mode': args.mlp_input}
 ctl = PerfBoostController(
     noiseless_forward=sys.noiseless_forward,
     input_init=sys.x0, output_init=sys.u_init,d_init=sys.d,

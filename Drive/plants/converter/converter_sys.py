@@ -728,7 +728,25 @@ class Converter(torch.nn.Module):
         else:
             self._compiled_step = torch.compile(self._step, **compile_kwargs)
 
+    def set_rollout_mode(self, functional=True, compile=False, **compile_kwargs):
+        """functional=True: rollout() runs the pure-function closed loop
+        (plants/converter/closed_loop_functional.py; same results, faster, compilable).
+        compile=True additionally wraps its step in torch.compile(**compile_kwargs)."""
+        self._functional = functional
+        self._functional_compile = compile_kwargs if compile else None
+        self._fcl = None
+
     def rollout(self,controller,data: torch.Tensor, no_PB = False, grad_start = 0):
+        if getattr(self, '_functional', False):
+            if self._fcl is None or self._fcl.ctl is not controller:
+                from plants.converter.closed_loop_functional import FunctionalClosedLoop
+                self._fcl = FunctionalClosedLoop(self, controller)
+                if self._functional_compile is not None:
+                    self._fcl.enable_compile(**self._functional_compile)
+            return self._fcl.rollout(data, no_PB=no_PB, grad_start=grad_start)
+        return self._rollout_object(controller, data, no_PB=no_PB, grad_start=grad_start)
+
+    def _rollout_object(self,controller,data: torch.Tensor, no_PB = False, grad_start = 0):
         """
         rollout with state-feedback controller
 

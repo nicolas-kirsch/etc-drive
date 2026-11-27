@@ -8,7 +8,7 @@ class ConverterDataset(CostumDataset):
     def __init__(self, random_seed, horizon, h, n_phases_lost=2,
                  fault_t0=300, fault_length=1810,
                  fault_start_angle=None, random_start_angle=False,
-                 fault_end_angle=None, random_end_angle=False):
+                 fault_end_angle=None, random_end_angle=False, lost_phase='c'):
         """
         Fault timing (steps of h; one 50 Hz period = 80 steps; angle 0 deg = peak of v_a):
             fault_t0:           earliest fault start step (fault is active for t_start <= t < t_end).
@@ -21,7 +21,9 @@ class ConverterDataset(CostumDataset):
                                 float deg -> first step >= t_start + fault_length at that angle.
             random_end_angle:   True -> per-sample extra length uniform in [0, 80) steps
                                 (overrides fault_end_angle).
-        Defaults reproduce the previous dataset (start 300, end 2110).
+            lost_phase:         phase lost when n_phases_lost == 1: 'a', 'b', 'c' (default, as before)
+                                or 'random' (per sample, uniform over a/b/c).
+        Defaults reproduce the previous dataset (start 300, end 2110, phase c).
         """
         # experiment and file names
         exp_name = 'Converter'
@@ -34,6 +36,8 @@ class ConverterDataset(CostumDataset):
         self.random_start_angle = random_start_angle
         self.fault_end_angle = fault_end_angle
         self.random_end_angle = random_end_angle
+        assert lost_phase in ('a', 'b', 'c', 'random'), lost_phase
+        self.lost_phase = lost_phase
         super().__init__(random_seed=random_seed, horizon=horizon, exp_name=exp_name, file_name=file_name)
 
     @staticmethod
@@ -124,7 +128,12 @@ class ConverterDataset(CostumDataset):
         tri_offset = torch.ones((d.shape[0],3))
 
         if self.n_phases_lost == 1:
-            tri_offset[:,2] = offset
+            if self.lost_phase == 'random':
+                cols = torch.randint(0, 3, (d.shape[0],))
+            else:
+                cols = torch.full((d.shape[0],), 'abc'.index(self.lost_phase))
+            self.lost_phases = cols                    # per-sample lost phase (0=a, 1=b, 2=c)
+            tri_offset[torch.arange(d.shape[0]), cols] = offset
         elif self.n_phases_lost == 2:
             print("Quaqua")
             tri_offset[:,2] = offset

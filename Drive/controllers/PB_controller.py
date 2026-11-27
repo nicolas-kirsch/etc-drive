@@ -9,6 +9,17 @@ from assistive_functions import to_tensor
 import torch.nn.functional as F
 from collections import OrderedDict
 
+# Per-unit bases of the MLP input [w_ (4, already per-unit) | d (4) | plant state x (8)], used
+# when mlp_input_mode == "pu". Fixed numbers on purpose: checkpoints depend on them.
+#   d = [tau_l, -, v_alpha, v_beta]:  tau_max = 46691 Nm, V_base = 5000 V
+#   x = [v_dc, i_ga, i_gb, i_dc, igv_a, igv_b, w, w_v]: V_base, I_base = 2222.2 A,
+#       igv: current-loop integrator, base V_base/|KI_g| = 5000/644.13 (-> its voltage contribution),
+#       w:   w_base = 126.66 (same as the REN's base_w),
+#       w_v: speed-loop integrator, base tau_max/KI_m = 46691/10317.6 (-> its torque contribution)
+MLP_INPUT_BASE = (1.0, 1.0, 1.0, 1.0,
+                  46691.0, 1.0, 5000.0, 5000.0,
+                  5000.0, 2222.2, 2222.2, 2222.2, 7.7624, 7.7624, 126.66, 4.5254)
+
 
 class PerfBoostController(nn.Module):
     """
@@ -32,6 +43,7 @@ class PerfBoostController(nn.Module):
         init_impulse: bool = False,
         ren_input_mode: str = "gated",
         hold_steps: int = None,
+        mlp_input_mode: str = "raw",
     ):
         """
          Args:
@@ -60,9 +72,15 @@ class PerfBoostController(nn.Module):
                 None (default): window closes at the first v_beta zero crossing after the fault
                 (at most one period). int: window stays open exactly hold_steps steps after the
                 last deviation, e.g. 400 = 100 ms of post-fault recovery.
+            mlp_input_mode (str): "raw" (default, what checkpoints without this key were trained
+                with): MLP sees physical units (v_dc ~ 5000 -> its tanh output saturates).
+                "pu": every MLP input divided by MLP_INPUT_BASE (all O(1)).
         """
         super().__init__()
         assert ren_input_mode in ("gated", "delta"), ren_input_mode
+        assert mlp_input_mode in ("raw", "pu"), mlp_input_mode
+        self.mlp_input_mode = mlp_input_mode
+        self.mlp_base = torch.tensor(MLP_INPUT_BASE).float().to(device)
         self.init_impulse = init_impulse
         self.ren_input_mode = ren_input_mode
         self.hold_steps = hold_steps
@@ -265,6 +283,8 @@ class PerfBoostController(nn.Module):
 
         mlp_input = torch.cat((w_[:,:,0:4],d,input_t), dim=2)
         mlp_input = mlp_input.view(input_t.shape[0],1, -1)
+        if self.mlp_input_mode == "pu":
+            mlp_input = mlp_input / self.mlp_base.view(1, 1, -1)
    
         # apply REN on disturbance
         output_REN = self.c_ren.forward(ren_input)
